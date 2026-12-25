@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#090b14">
+<title>ZIP2APK — Android Build Studio</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="ambient"></div>
+<header class="topbar">
+  <a class="brand" href="#"><span class="brand-mark">Z</span><span>ZIP<span class="accent">2</span>APK<small>ANDROID BUILD STUDIO</small></span></a>
+  <div class="top-actions"><span class="guest">● GUEST MODE</span><button id="themeBtn" class="icon-btn" aria-label="Toggle theme">☼</button><button id="settingsBtn" class="icon-btn" aria-label="Settings">⚙</button></div>
+</header>
+<main class="shell">
+  <section class="hero">
+    <div class="eyebrow"><span class="pulse"></span> ONLINE ANDROID BUILD STUDIO</div>
+    <h1>Turn your projects<br><span class="gradient">into Android apps.</span></h1>
+    <p>Upload a website or Android project ZIP and prepare an APK build.</p>
+  </section>
+
+  <section class="mode-grid">
+    <button class="mode selected" data-mode="website"><span class="mode-icon">⌘</span><b>Website ZIP</b><small>HTML · CSS · JavaScript</small><i>Recommended for web apps</i></button>
+    <button class="mode" data-mode="android"><span class="mode-icon">▣</span><b>Android Project ZIP</b><small>Gradle · Android SDK</small><i>Existing Android projects</i></button>
+  </section>
+
+  <section class="panel">
+    <div class="section-head"><div><span class="step">01</span><h2>Upload project</h2></div><span class="muted">ZIP · Max 100 MB</span></div>
+    <label class="dropzone" id="dropzone">
+      <input id="zipFile" type="file" accept=".zip,application/zip">
+      <span class="upload-icon">↑</span><b>Drop your ZIP file here</b><span class="muted">or <u>browse files</u></span>
+      <small id="fileInfo">Only .zip files are accepted</small>
+    </label>
+  </section>
+
+  <section class="panel">
+    <div class="section-head"><div><span class="step">02</span><h2>App configuration</h2></div></div>
+    <div class="form-grid">
+      <label>App name<input id="appName" maxlength="40" value="My Android App" placeholder="My Android App"></label>
+      <label>Package ID<input id="packageId" value="com.example.myapp" placeholder="com.example.myapp"></label>
+      <label>Version name<input id="versionName" value="1.0.0"></label>
+      <label>Version code<input id="versionCode" type="number" min="1" value="1"></label>
+    </div>
+    <div class="permission-title"><div><b>Permission declarations</b><small>Only select permissions your app genuinely needs.</small></div><span class="muted">Optional</span></div>
+    <div class="permission-grid">
+      <label><input type="checkbox" value="camera"> Camera</label>
+      <label><input type="checkbox" value="location"> Location</label>
+      <label><input type="checkbox" value="microphone"> Microphone</label>
+      <label><input type="checkbox" value="notifications"> Notifications</label>
+      <label><input type="checkbox" value="photos"> Photos & videos</label>
+      <label><input type="checkbox" value="bluetooth"> Bluetooth</label>
+    </div>
+    <p class="notice">Permission declarations alone do not create permission prompts. Native integration and app functionality are required. The current starter only accepts these settings for future build integration.</p>
+  </section>
+
+  <section class="panel">
+    <div class="section-head"><div><span class="step">03</span><h2>Build output</h2></div></div>
+    <div class="output-row"><label><input type="radio" name="output" value="apk" checked> APK <small>Install on Android</small></label><label class="disabled"><input type="radio" name="output" value="aab" disabled> AAB <small>Planned update</small></label></div>
+    <button id="buildBtn" class="primary" disabled><span>✦</span> Build APK</button>
+    <div id="status" class="status hidden"><div class="status-line"><b id="statusTitle">Preparing build</b><span id="statusPct">0%</span></div><div class="progress"><span id="progressBar"></span></div><pre id="logs">Waiting for build...</pre></div>
+  </section>
+
+  <section class="panel history-panel">
+    <div class="section-head"><div><span class="step">↺</span><h2>Recent builds</h2></div><button id="clearHistory" class="text-btn">Clear history</button></div>
+    <div id="history"><p class="muted empty">Your recent builds will appear here.</p></div>
+  </section>
+  <footer>ZIP2APK V1.0 PRO <span>Developed by <b>Jemar Nanding</b></span></footer>
+</main>
+
+<div class="modal hidden" id="settingsModal"><div class="modal-card">
+  <button class="close" id="closeSettings">×</button><div class="eyebrow">PREFERENCES</div><h2>Settings</h2>
+  <label class="setting-row">Appearance <select id="appearance"><option value="dark">Dark</option><option value="light">Light</option></select></label>
+  <label class="setting-row">Language <select><option>English</option><option disabled>Filipino — coming soon</option></select></label>
+  <div class="setting-row"><span>Build notifications</span><span class="muted">Browser dependent</span></div>
+  <div class="setting-row"><span>Account system</span><span class="coming">V2.0 · Coming soon</span></div>
+  <div class="setting-row"><span>Custom commission</span><span class="coming">Available separately</span></div>
+  <div class="developer"><b>ZIP2APK</b><small>Version 1.0 PRO</small><span>Developed by <strong>Jemar Nanding</strong></span></div>
+</div></div>
+<div class="modal hidden" id="adModal"><div class="modal-card ad-card">
+  <div class="ad-label">ADVERTISEMENT · DEMO PLACEHOLDER</div><div class="ad-symbol">▶</div><h2>Support ZIP2APK</h2><p>A real rewarded advertisement provider has not been connected yet.</p><button id="adContinue" class="primary">Continue to download (demo)</button><small>Do not use this demo button as proof of a completed ad view.</small>
+</div></div>
+<script src="config.js"></script><script src="app.js"></script>
+</body></html>
