@@ -4,6 +4,7 @@ import cors from "cors";
 import multer from "multer";
 import {
   randomUUID,
+  randomBytes,
   timingSafeEqual
 } from "node:crypto";
 import fs from "node:fs";
@@ -15,101 +16,142 @@ import { promisify } from "node:util";
 const run = promisify(execFile);
 const app = express();
 
-// ================================
-// CONFIGURATION
-// ================================
-
 const PORT = process.env.PORT || 8080;
-const API_KEY = process.env.BUILD_API_KEY || "";
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || "";
 
 const ROOT = "/app/jobs";
-
 fs.mkdirSync(ROOT, { recursive: true });
 
 const jobs = new Map();
+const sessions = new Map();
+const ipUsage = new Map();
 
 const MAX_UPLOAD = 20 * 1024 * 1024;
 const MAX_JOBS = 1;
+const SESSION_LIFETIME = 2 * 60 * 60 * 1000;
 const JOB_RETENTION = 60 * 60 * 1000;
-const MAX_ZIP_FILES = 1000;
 
 let activeBuilds = 0;
 
-// ================================
-// EXPRESS SECURITY
-// ================================
-
 app.disable("x-powered-by");
+app.set("trust proxy", 1);
 
 app.use(cors({
   origin: ALLOWED_ORIGIN || false
 }));
 
-app.use(express.json({
-  limit: "20kb"
-}));
+app.use(express.json({ limit: "20kb" }));
 
-// ================================
-// API AUTHENTICATION
-// ================================
+// ==================================
+// GUEST RATE LIMIT
+// ==================================
 
-function authorized(req) {
-  const token = req.headers.authorization || "";
-  const expected = `Bearer ${API_KEY}`;
-
-  if (!API_KEY || token.length !== expected.length) {
-    return false;
-  }
-
-  return timingSafeEqual(
-    Buffer.from(token),
-    Buffer.from(expected)
-  );
+function getIP(req) {
+  return req.ip || req.socket.remoteAddress || "unknown";
 }
 
-function requireKey(req, res, next) {
-  if (!authorized(req)) {
-    return res.status(401).json({
-      error: "Unauthorized"
+function checkRateLimit(ip) {
+  const now = Date.now();
+  let data = ipUsage.get(ip);
+
+  if (!data || now - data.started > 60 * 60 * 1000) {
+    data = {
+      started: now,
+      sessions: 0,
+      builds: 0
+    };
+  }
+
+  return data;
+}
+
+function saveUsage(ip, data) {
+  ipUsage.set(ip, data);
+}
+
+// ==================================
+// GUEST SESSION
+// ==================================
+
+app.post("/api/session", (req, res) => {
+  const ip = getIP(req);
+  const usage = checkRateLimit(ip);
+
+  if (usage.sessions >= 10) {
+    return res.status(429).json({
+      error: "Too many guest sessions. Try again later."
     });
   }
 
+  usage.sessions++;
+  saveUsage(ip, usage);
+
+  const token = randomBytes(32).toString("hex");
+
+  sessions.set(token, {
+    ip,
+    expires: Date.now() + SESSION_LIFETIME
+  });
+
+  res.json({
+    token,
+    expiresIn: SESSION_LIFETIME
+  });
+});
+
+function requireGuest(req, res, next) {
+  const header = req.headers.authorization || "";
+  const token = header.startsWith("Bearer ")
+    ? header.slice(7)
+    : "";
+
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    return res.status(401).json({
+      error: "Guest session required"
+    });
+  }
+
+  const session = sessions.get(token);
+
+  if (
+    !session ||
+    session.expires < Date.now() ||
+    session.ip !== getIP(req)
+  ) {
+    sessions.delete(token);
+
+    return res.status(401).json({
+      error: "Guest session expired. Refresh the page."
+    });
+  }
+
+  req.guest = session;
   next();
 }
 
-// ================================
-// UPLOAD CONFIGURATION
-// ================================
+// ==================================
+// UPLOAD
+// ==================================
 
 const upload = multer({
   dest: os.tmpdir(),
-
   limits: {
     fileSize: MAX_UPLOAD,
     files: 1,
     fields: 10,
     parts: 11
   },
-
   fileFilter(req, file, cb) {
-    if (
-      !file.originalname
-        .toLowerCase()
-        .endsWith(".zip")
-    ) {
-      return cb(
-        new Error("Only ZIP files are accepted")
-      );
+    if (!file.originalname.toLowerCase().endsWith(".zip")) {
+      return cb(new Error("Only ZIP files are accepted"));
     }
-
     cb(null, true);
   }
 });
 
-// ================================
-// HELPER FUNCTIONS
-// ================================
+// ==================================
+// HELPERS
+// ==================================
 
 function safePath(base, name) {
   const output = path.resolve(base, name);
@@ -126,14 +168,11 @@ function safePath(base, name) {
 
 function update(id, data) {
   const job = jobs.get(id);
-
   if (!job) return;
 
   Object.assign(job, data);
 
-  if (
-    ["success", "failed"].includes(data.status)
-  ) {
+  if (["success", "failed"].includes(data.status)) {
     job.finishedAt = Date.now();
   }
 }
@@ -148,22 +187,26 @@ function xmlEscape(value) {
   })[c]);
 }
 
-// ================================
-// JOB CLEANUP
-// ================================
+// ==================================
+// CLEANUP
+// ==================================
 
 setInterval(() => {
   const now = Date.now();
 
-  for (const [id, job] of jobs.entries()) {
+  for (const [token, session] of sessions) {
+    if (session.expires < now) {
+      sessions.delete(token);
+    }
+  }
+
+  for (const [id, job] of jobs) {
     if (
       job.finishedAt &&
       now - job.finishedAt > JOB_RETENTION
     ) {
-      const folder = path.join(ROOT, id);
-
       fs.rm(
-        folder,
+        path.join(ROOT, id),
         { recursive: true, force: true },
         () => {}
       );
@@ -171,11 +214,17 @@ setInterval(() => {
       jobs.delete(id);
     }
   }
+
+  for (const [ip, data] of ipUsage) {
+    if (now - data.started > 60 * 60 * 1000) {
+      ipUsage.delete(ip);
+    }
+  }
 }, 10 * 60 * 1000).unref();
 
-// ================================
-// VALIDATE APP INFORMATION
-// ================================
+// ==================================
+// VALIDATION
+// ==================================
 
 function validateMeta(body) {
   const packageId = String(
@@ -189,14 +238,10 @@ function validateMeta(body) {
     throw new Error("Invalid Android package ID");
   }
 
-  const appName = String(
-    body.appName || "My App"
-  ).trim();
+  const appName = String(body.appName || "My App").trim();
 
   if (!appName || appName.length > 40) {
-    throw new Error(
-      "App name must be 1-40 characters"
-    );
+    throw new Error("App name must be 1-40 characters");
   }
 
   const allowed = [
@@ -208,58 +253,40 @@ function validateMeta(body) {
     "bluetooth"
   ];
 
-  let permissions = [];
+  let permissions;
 
   try {
-    permissions = JSON.parse(
-      body.permissions || "[]"
-    );
+    permissions = JSON.parse(body.permissions || "[]");
   } catch {
     throw new Error("Invalid permissions");
   }
 
   if (!Array.isArray(permissions)) {
-    throw new Error(
-      "Permissions must be an array"
-    );
+    throw new Error("Permissions must be an array");
   }
 
-  permissions = [
-    ...new Set(permissions)
-  ].filter(p => allowed.includes(p));
+  permissions = [...new Set(permissions)].filter(
+    p => allowed.includes(p)
+  );
 
-  return {
-    appName,
-    packageId,
-    permissions
-  };
+  return { appName, packageId, permissions };
 }
 
-// ================================
-// EXTRACT WEBSITE ZIP
-// ================================
+// ==================================
+// ZIP EXTRACTION
+// ==================================
 
 async function extractWebsite(zip, destination) {
   const { stdout } = await run(
     "unzip",
     ["-Z1", zip],
-    {
-      timeout: 30000,
-      maxBuffer: 2 * 1024 * 1024
-    }
+    { timeout: 30000, maxBuffer: 2 * 1024 * 1024 }
   );
 
-  const names = stdout
-    .split(/\r?\n/)
-    .filter(Boolean);
+  const names = stdout.split(/\r?\n/).filter(Boolean);
 
-  if (
-    !names.length ||
-    names.length > MAX_ZIP_FILES
-  ) {
-    throw new Error(
-      "Invalid ZIP or too many files"
-    );
+  if (!names.length || names.length > 1000) {
+    throw new Error("Invalid ZIP or too many files");
   }
 
   for (const name of names) {
@@ -280,38 +307,23 @@ async function extractWebsite(zip, destination) {
   await run(
     "unzip",
     ["-q", zip, "-d", destination],
-    {
-      timeout: 60000,
-      maxBuffer: 2 * 1024 * 1024
-    }
+    { timeout: 60000 }
   );
 
   let site = destination;
 
-  if (
-    !fs.existsSync(
-      path.join(site, "index.html")
-    )
-  ) {
-    const folders = fs.readdirSync(
-      site,
-      { withFileTypes: true }
-    ).filter(x => x.isDirectory());
+  if (!fs.existsSync(path.join(site, "index.html"))) {
+    const folders = fs.readdirSync(site, {
+      withFileTypes: true
+    }).filter(x => x.isDirectory());
 
     if (
       folders.length === 1 &&
       fs.existsSync(
-        path.join(
-          site,
-          folders[0].name,
-          "index.html"
-        )
+        path.join(site, folders[0].name, "index.html")
       )
     ) {
-      site = path.join(
-        site,
-        folders[0].name
-      );
+      site = path.join(site, folders[0].name);
     } else {
       throw new Error(
         "ZIP must contain index.html at its root or one folder below"
@@ -322,29 +334,17 @@ async function extractWebsite(zip, destination) {
   return site;
 }
 
-// ================================
-// CREATE ANDROID PROJECT
-// ================================
+// ==================================
+// ANDROID PROJECT
+// ==================================
 
-async function createAndroidProject(
-  site,
-  work,
-  meta
-) {
-  const project = path.join(
-    work,
-    "generated"
-  );
+async function createAndroidProject(site, work, meta) {
+  const project = path.join(work, "generated");
+  const main = path.join(project, "app/src/main");
 
-  const main = path.join(
-    project,
-    "app/src/main"
-  );
-
-  fs.mkdirSync(
-    path.join(main, "assets/site"),
-    { recursive: true }
-  );
+  fs.mkdirSync(path.join(main, "assets/site"), {
+    recursive: true
+  });
 
   fs.cpSync(
     site,
@@ -358,7 +358,8 @@ async function createAndroidProject(
     ...meta.packageId.split(".")
   );
 
-  fs.mkdirSync(javaPath, {
+  fs.mkdirSync(javaPath, { recursive: true });
+  fs.mkdirSync(path.join(project, "app"), {
     recursive: true
   });
 
@@ -371,17 +372,13 @@ async function createAndroidProject(
         gradlePluginPortal()
       }
     }
-
     dependencyResolutionManagement {
-      repositoriesMode.set(
-        RepositoriesMode.FAIL_ON_PROJECT_REPOS
-      )
+      repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
       repositories {
         google()
         mavenCentral()
       }
     }
-
     rootProject.name = 'ZIP2APK'
     include ':app'`
   );
@@ -396,16 +393,9 @@ async function createAndroidProject(
     "org.gradle.jvmargs=-Xmx1536m -Dfile.encoding=UTF-8\nandroid.useAndroidX=true\n"
   );
 
-  fs.mkdirSync(
-    path.join(project, "app"),
-    { recursive: true }
-  );
-
   fs.writeFileSync(
     path.join(project, "app/build.gradle"),
-    `plugins {
-      id 'com.android.application'
-    }
+    `plugins { id 'com.android.application' }
 
     android {
       namespace '${meta.packageId}'
@@ -430,42 +420,33 @@ async function createAndroidProject(
     bluetooth: "android.permission.BLUETOOTH_CONNECT"
   };
 
-  const permissions = meta.permissions
-    .map(p =>
-      `<uses-permission android:name="${permissionMap[p]}"/>`
-    )
-    .join("\n");
+  const permissions = meta.permissions.map(
+    p => `<uses-permission android:name="${permissionMap[p]}"/>`
+  ).join("\n");
 
   fs.writeFileSync(
     path.join(main, "AndroidManifest.xml"),
     `<manifest xmlns:android="http://schemas.android.com/apk/res/android">
       <uses-permission android:name="android.permission.INTERNET"/>
       ${permissions}
-
       <application
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:label="${xmlEscape(meta.appName)}"
         android:usesCleartextTraffic="false">
-
         <activity
           android:name=".MainActivity"
           android:exported="true">
-
           <intent-filter>
             <action android:name="android.intent.action.MAIN"/>
             <category android:name="android.intent.category.LAUNCHER"/>
           </intent-filter>
-
         </activity>
       </application>
     </manifest>`
   );
 
   fs.writeFileSync(
-    path.join(
-      javaPath,
-      "MainActivity.java"
-    ),
+    path.join(javaPath, "MainActivity.java"),
     `package ${meta.packageId};
 
 import android.app.Activity;
@@ -474,24 +455,13 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
 public class MainActivity extends Activity {
-
   @Override
   public void onCreate(Bundle state) {
     super.onCreate(state);
-
     WebView web = new WebView(this);
-
-    web.setWebViewClient(
-      new WebViewClient()
-    );
-
-    web.getSettings()
-      .setJavaScriptEnabled(true);
-
-    web.loadUrl(
-      "file:///android_asset/site/index.html"
-    );
-
+    web.setWebViewClient(new WebViewClient());
+    web.getSettings().setJavaScriptEnabled(true);
+    web.loadUrl("file:///android_asset/site/index.html");
     setContentView(web);
   }
 }`
@@ -500,16 +470,13 @@ public class MainActivity extends Activity {
   return project;
 }
 
-// ================================
-// BUILD APK
-// ================================
+// ==================================
+// BUILD JOB
+// ==================================
 
 async function buildJob(id, file, meta) {
   const work = path.join(ROOT, id);
-
-  fs.mkdirSync(work, {
-    recursive: true
-  });
+  fs.mkdirSync(work, { recursive: true });
 
   try {
     update(id, {
@@ -518,17 +485,10 @@ async function buildJob(id, file, meta) {
       message: "Extracting website ZIP"
     });
 
-    const source = path.join(
-      work,
-      "source"
-    );
-
+    const source = path.join(work, "source");
     fs.mkdirSync(source);
 
-    const site = await extractWebsite(
-      file,
-      source
-    );
+    const site = await extractWebsite(file, source);
 
     update(id, {
       status: "building",
@@ -536,11 +496,7 @@ async function buildJob(id, file, meta) {
       message: "Preparing Android application"
     });
 
-    const project = await createAndroidProject(
-      site,
-      work,
-      meta
-    );
+    const project = await createAndroidProject(site, work, meta);
 
     update(id, {
       progress: 50,
@@ -549,10 +505,7 @@ async function buildJob(id, file, meta) {
 
     await run(
       "gradle",
-      [
-        "--no-daemon",
-        "assembleDebug"
-      ],
+      ["--no-daemon", "assembleDebug"],
       {
         cwd: project,
         timeout: 12 * 60 * 1000,
@@ -566,9 +519,7 @@ async function buildJob(id, file, meta) {
     );
 
     if (!fs.existsSync(apk)) {
-      throw new Error(
-        "APK output was not found"
-      );
+      throw new Error("APK output was not found");
     }
 
     fs.copyFileSync(
@@ -584,18 +535,13 @@ async function buildJob(id, file, meta) {
     });
 
   } catch (error) {
-    console.error(
-      "Build error:",
-      error.message
-    );
+    console.error("Build error:", error.message);
 
     update(id, {
       status: "failed",
       progress: 0,
       message: "Build failed",
-      error: String(
-        error.message
-      ).slice(0, 500)
+      error: String(error.message).slice(0, 500)
     });
 
   } finally {
@@ -605,9 +551,9 @@ async function buildJob(id, file, meta) {
   }
 }
 
-// ================================
-// HEALTH CHECK
-// ================================
+// ==================================
+// HEALTH
+// ==================================
 
 app.get("/health", (_, res) => {
   res.json({
@@ -616,28 +562,23 @@ app.get("/health", (_, res) => {
   });
 });
 
-// ================================
+// ==================================
 // START BUILD
-// ================================
+// ==================================
 
 app.post(
   "/api/build",
-  requireKey,
+  requireGuest,
 
   (req, res, next) => {
-    upload.single("project")(
-      req,
-      res,
-      error => {
-        if (error) {
-          return res.status(400).json({
-            error: error.message
-          });
-        }
-
-        next();
+    upload.single("project")(req, res, error => {
+      if (error) {
+        return res.status(400).json({
+          error: error.message
+        });
       }
-    );
+      next();
+    });
   },
 
   (req, res) => {
@@ -647,11 +588,22 @@ app.post(
       });
     }
 
+    const ip = getIP(req);
+    const usage = checkRateLimit(ip);
+
+    if (usage.builds >= 3) {
+      fs.unlink(req.file.path, () => {});
+
+      return res.status(429).json({
+        error: "Guest build limit reached. Try again later."
+      });
+    }
+
     if (activeBuilds >= MAX_JOBS) {
       fs.unlink(req.file.path, () => {});
 
       return res.status(429).json({
-        error: "Build queue is full"
+        error: "Build server is busy. Try again later."
       });
     }
 
@@ -666,11 +618,15 @@ app.post(
 
       const id = randomUUID();
 
+      usage.builds++;
+      saveUsage(ip, usage);
+
       jobs.set(id, {
         status: "queued",
         progress: 2,
         message: "Build queued",
-        created: Date.now()
+        created: Date.now(),
+        ownerIP: ip
       });
 
       activeBuilds++;
@@ -680,16 +636,10 @@ app.post(
         status: "queued"
       });
 
-      buildJob(
-        id,
-        req.file.path,
-        meta
-      ).finally(() => {
-        activeBuilds = Math.max(
-          0,
-          activeBuilds - 1
-        );
-      });
+      buildJob(id, req.file.path, meta)
+        .finally(() => {
+          activeBuilds = Math.max(0, activeBuilds - 1);
+        });
 
     } catch (error) {
       fs.unlink(req.file.path, () => {});
@@ -701,17 +651,15 @@ app.post(
   }
 );
 
-// ================================
+// ==================================
 // BUILD STATUS
-// ================================
+// ==================================
 
 app.get(
   "/api/build/:id",
-  requireKey,
+  requireGuest,
   (req, res) => {
-    if (
-      !/^[a-f0-9-]{36}$/i.test(req.params.id)
-    ) {
+    if (!/^[a-f0-9-]{36}$/i.test(req.params.id)) {
       return res.status(400).json({
         error: "Invalid build ID"
       });
@@ -719,7 +667,7 @@ app.get(
 
     const job = jobs.get(req.params.id);
 
-    if (!job) {
+    if (!job || job.ownerIP !== req.guest.ip) {
       return res.status(404).json({
         error: "Build not found"
       });
@@ -729,17 +677,15 @@ app.get(
   }
 );
 
-// ================================
-// DOWNLOAD APK
-// ================================
+// ==================================
+// DOWNLOAD
+// ==================================
 
 app.get(
   "/api/build/:id/download",
-  requireKey,
+  requireGuest,
   (req, res) => {
-    if (
-      !/^[a-f0-9-]{36}$/i.test(req.params.id)
-    ) {
+    if (!/^[a-f0-9-]{36}$/i.test(req.params.id)) {
       return res.status(400).json({
         error: "Invalid build ID"
       });
@@ -755,6 +701,7 @@ app.get(
 
     if (
       !job ||
+      job.ownerIP !== req.guest.ip ||
       job.status !== "success" ||
       !fs.existsSync(apk)
     ) {
@@ -763,43 +710,28 @@ app.get(
       });
     }
 
-    res.download(
-      apk,
-      "app-debug.apk"
-    );
+    res.download(apk, "app-debug.apk");
   }
 );
 
-// ================================
-// ERROR HANDLER
-// ================================
+// ==================================
+// ERRORS
+// ==================================
 
 app.use((error, req, res, next) => {
   console.error(error.message);
 
-  if (res.headersSent) {
-    return next(error);
-  }
+  if (res.headersSent) return next(error);
 
   res.status(500).json({
     error: "Internal server error"
   });
 });
 
-// ================================
-// START SERVER
-// ================================
-
-if (!API_KEY) {
-  console.error(
-    "BUILD_API_KEY environment variable is required"
-  );
-
-  process.exit(1);
-}
+// ==================================
+// START
+// ==================================
 
 app.listen(PORT, () => {
-  console.log(
-    `ZIP2APK server listening on ${PORT}`
-  );
+  console.log(`ZIP2APK Guest Server running on ${PORT}`);
 });
